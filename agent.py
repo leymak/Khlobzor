@@ -74,7 +74,9 @@ def parse_standings() -> str:
     out = []
     for idx, tbl in enumerate(soup.find_all("table"), 1):
         rows = [
-            " | ".join(c for c in [re.sub(r"\s+", " ", td.get_text(" ", strip=True)) for td in tr.find_all(["th", "td"])] if c)[:120]
+            " | ".join(
+                c for c in [re.sub(r"\s+", " ", td.get_text(" ", strip=True)) for td in tr.find_all(["th", "td"])] if c
+            )[:120]
             for tr in tbl.find_all("tr")
         ]
         rows = [r for r in rows if r.count("|") >= 4]
@@ -83,7 +85,6 @@ def parse_standings() -> str:
     if out:
         return "\n\n".join(out[:2])
 
-    # Если таблица сверстана через div — берем очищенный текст основного блока
     root = soup.find("main") or soup.body or soup
     lines = [re.sub(r"\s+", " ", l).strip() for l in root.get_text("\n").splitlines() if l.strip()]
     return "\n".join(lines[:140])
@@ -109,7 +110,6 @@ def parse_games(target_dot: str, year: int, mode: str) -> list[dict]:
     if not soup:
         return []
 
-    # Собираем ссылки на карточки матчей
     match_links = {}
     for a in soup.find_all("a", href=re.compile(r"/hockey/match/")):
         href = urljoin("https://www.sports.ru", a["href"])
@@ -125,14 +125,12 @@ def parse_games(target_dot: str, year: int, mode: str) -> list[dict]:
     day_lines = []
 
     for line in lines:
-        # Короткая строка с датой переключает текущий игровой день
         if len(line) <= 50:
             dt = norm_date(line, year)
             if dt:
                 active_dt = dt
                 if dt not in dates_seen:
                     dates_seen.append(dt)
-                # Если в самой строке с датой есть время или команды — сохраняем
                 if active_dt == target_dot and (TIME_RE.search(line) or len(line) > 16):
                     day_lines.append(line)
                 continue
@@ -145,7 +143,6 @@ def parse_games(target_dot: str, year: int, mode: str) -> list[dict]:
     if not day_lines:
         return []
 
-    # Группируем строки дня по матчам (ориентир — время начала HH:MM)
     games = []
     chunk = []
     for item in day_lines:
@@ -213,44 +210,103 @@ def send_telegram(raw_text: str) -> None:
         chunks.append(cur)
 
     for i, chunk in enumerate(chunks, 1):
-        resp = requests.post(url, json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=20)
+        resp = requests.post(
+            url,
+            json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
+            timeout=20,
+        )
         if not resp.ok:
             plain = re.sub(r"<[^>]+>", "", chunk)
-            requests.post(url, json={"chat_id": chat_id, "text": plain, "disable_web_page_preview": True}, timeout=20).raise_for_status()
+            requests.post(
+                url,
+                json={"chat_id": chat_id, "text": plain, "disable_web_page_preview": True},
+                timeout=20,
+            ).raise_for_status()
         logging.info("Опубликована часть %d/%d", i, len(chunks))
         time.sleep(1)
 
 
+def resolve_mode(now: datetime) -> str:
+    forced = os.getenv("RUN_MODE", "auto").strip().lower()
+    if forced in ("morning", "tomorrow", "evening"):
+        return forced
+
+    # Определяем режим по часу cron-триггера (не зависит от задержек GitHub Actions)
+    trigger_cron = os.getenv("TRIGGER_CRON", "").strip()
+    parts = trigger_cron.split()
+    if len(parts) == 5:
+        cron_hour = parts[1]
+        if cron_hour in ("5", "6"):
+            return "morning"
+        if cron_hour in ("8", "9"):
+            return "tomorrow"
+        if cron_hour in ("20", "21"):
+            return "evening"
+
+    # Запасной вариант при ручном запуске в режиме auto (по МСК)
+    if now.hour < 6 or now.hour >= 22:
+        return "evening"
+    if now.hour < 11:
+        return "morning"
+    return "tomorrow"
+
+
 def main() -> None:
     now = datetime.now(MSK)
-    forced = os.getenv("RUN_MODE", "auto").strip().lower()
-    mode = forced if forced in ("morning", "evening") else ("morning" if now.hour < 16 else "evening")
-    date_dot = now.strftime("%d.%m.%Y")
-    date_label = f"{now.day} {MONTHS_RU[now.month]} {now.year}"
-    logging.info("Старт агента | %s МСК | Режим: %s", now.strftime("%d.%m.%Y %H:%M"), mode)
+    mode = resolve_mode(now)
 
-    games = parse_games(date_dot, now.year, mode)
+    if mode == "evening":
+        # В 00:00 МСК (и до 05:59) итоги нужны за вчерашний игровой день
+        target_dt = now - timedelta(days=1) if now.hour < 6 else now
+    elif mode == "tomorrow":
+        # В 12:00 МСК — матчи на завтра
+        target_dt = now + timedelta(days=1)
+    else:
+        # В 09:00 МСК — матчи на сегодня
+        target_dt = now
+
+    date_dot = target_dt.strftime("%d.%m.%Y")
+    date_label = f"{target_dt.day} {MONTHS_RU[target_dt.month]} {target_dt.year}"
+    logging.info(
+        "Старт агента | Сейчас: %s МСК | Режим: %s | Дата матчей: %s",
+        now.strftime("%d.%m.%Y %H:%M"),
+        mode,
+        date_dot,
+    )
+
+    games = parse_games(date_dot, target_dt.year, mode)
     if not games:
         logging.info("На %s матчей КХЛ не найдено. Выход.", date_dot)
         return
 
     logging.info("Найдено матчей: %d", len(games))
     standings = parse_standings()
-    games_str = "\n".join(f"{i}. {g['summary']}" + (f" | Стат: {g['stats']}" if g["stats"] else "") for i, g in enumerate(games, 1))
+    games_str = "\n".join(
+        f"{i}. {g['summary']}" + (f" | Стат: {g['stats']}" if g["stats"] else "")
+        for i, g in enumerate(games, 1)
+    )
 
     sys_p = (
         "Ты хоккейный аналитик Telegram-канала о КХЛ. Пиши ярко и по делу без выдуманных фактов. "
         "Используй ТОЛЬКО HTML-теги Telegram: <b>, <i>, <blockquote>. Никакого Markdown (** или #)."
     )
+
     if mode == "morning":
         usr_p = (
-            f"Сделай утренний разбор матчей КХЛ на {date_label}.\nТАБЛИЦА:\n{standings}\n\nМАТЧИ:\n{games_str}\n\n"
+            f"Сделай утренний разбор матчей КХЛ на сегодня ({date_label}).\nТАБЛИЦА:\n{standings}\n\nМАТЧИ:\n{games_str}\n\n"
             f"Формат:\n🏒 <b>Игровой день КХЛ — {date_label}</b>\nПо каждому матчу: время МСК, места в таблице и очки, "
             "<b>Плюсы и минусы команд</b>, <b>Ключ к матчу</b>.\nВ конце: <blockquote>Главный матч дня и вопрос подписчикам.</blockquote>"
         )
+    elif mode == "tomorrow":
+        usr_p = (
+            f"Сделай дневной анонс матчей КХЛ на завтра ({date_label}).\nТАБЛИЦА:\n{standings}\n\nМАТЧИ:\n{games_str}\n\n"
+            f"Формат:\n📅 <b>Анонс матчей КХЛ на завтра — {date_label}</b>\nПо каждому матчу: время начала (МСК), "
+            "текущие места в таблице и очки, <b>Главная интрига</b> и на что обратить внимание.\n"
+            "В конце: <blockquote>Самый ожидаемый матч завтрашнего дня и вопрос подписчикам.</blockquote>"
+        )
     else:
         usr_p = (
-            f"Сделай вечерний итог матчей КХЛ за {date_label}.\nТАБЛИЦА:\n{standings}\n\nРЕЗУЛЬТАТЫ:\n{games_str}\n\n"
+            f"Сделай ночной итог матчей КХЛ за {date_label}.\nТАБЛИЦА:\n{standings}\n\nРЕЗУЛЬТАТЫ:\n{games_str}\n\n"
             f"Формат:\n🚨 <b>Итоги игрового дня КХЛ — {date_label}</b>\nПо каждому матчу: счет, ход игры и блок "
             "<b>Разбор игры и что пошло не так</b> (причины поражения проигравшей команды).\nВ конце: <blockquote>Главный итог вечера.</blockquote>"
         )

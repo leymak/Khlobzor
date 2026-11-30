@@ -2,20 +2,23 @@ name: KHL Daily Analytics Agent
 
 on:
   schedule:
-    # 06:00 UTC = 09:00 МСК (утреннее превью и разбор плюсов/минусов)
+    # 06:00 UTC = 09:00 МСК (матчи на сегодня)
     - cron: "0 6 * * *"
-    # 20:00 UTC = 23:00 МСК (вечерние итоги и разбор ошибок)
-    - cron: "0 20 * * *"
+    # 09:00 UTC = 12:00 МСК (анонс матчей на завтра)
+    - cron: "0 9 * * *"
+    # 21:00 UTC = 00:00 МСК (итоги прошедшего дня)
+    - cron: "0 21 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Режим запуска (auto, morning или evening)"
+        description: "Режим запуска (auto, morning, tomorrow или evening)"
         required: true
         default: "auto"
         type: choice
         options:
           - auto
           - morning
+          - tomorrow
           - evening
 
 jobs:
@@ -40,4 +43,5 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           RUN_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          TRIGGER_CRON: ${{ github.event.schedule }}
         run: python agent.py

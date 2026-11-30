@@ -27,7 +27,6 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
-# openrouter/free перенесён в конец как крайний резерв
 FREE_MODELS = [
     "google/gemma-4-31b-it:free",
     "qwen/qwen3.8-27b:free",
@@ -36,8 +35,11 @@ FREE_MODELS = [
     "openrouter/free",
 ]
 
-DATE_RU_RE = re.compile(rf"\b(\d{{1,2}})\s+({'|'.join(MONTHS_RU.values())})\b", re.I)
-DATE_DOT_RE = re.compile(r"\b(\d{2})\.(\d{2})(?:\.(\d{4}))?\b")
+DATE_RU_RE = re.compile(rf"\b(\d{{1,2}})\s+({'|'.join(MONTHS_RU.values())})(?:\s+(\d{{4}}))?\b", re.I)
+DATE_DOT_FULL_RE = re.compile(r"\b(\d{1,2})\.(\d{2})\.(\d{2,4})\b")
+DATE_DOT_SHORT_RE = re.compile(r"^\s*(\d{2})\.(\d{2})(?:\s|,|$)")
+MATCH_HREF_RE = re.compile(r"/hockey/match/[^/?#]+")
+TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):[0-5]\d\b")
 ALLOWED_TAG_RE = re.compile(r"</?(?:b|i|blockquote)>", re.I)
 
 
@@ -58,18 +60,28 @@ def fetch_soup(url: str, timeout: int = 25) -> BeautifulSoup | None:
 
 
 def norm_date(text: str, year: int) -> str | None:
-    m = DATE_DOT_RE.search(text)
+    m = DATE_DOT_FULL_RE.search(text)
     if m:
-        d, mo = int(m.group(1)), int(m.group(2))
-        y = int(m.group(3)) if m.group(3) else year
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
         if 1 <= d <= 31 and 1 <= mo <= 12:
             return f"{d:02d}.{mo:02d}.{y}"
+
     m = DATE_RU_RE.search(text)
     if m:
         day = int(m.group(1))
         month = next((k for k, v in MONTHS_RU.items() if v == m.group(2).lower()), None)
+        y = int(m.group(3)) if m.group(3) else year
         if month and 1 <= day <= 31:
-            return f"{day:02d}.{month:02d}.{year}"
+            return f"{day:02d}.{month:02d}.{y}"
+
+    m = DATE_DOT_SHORT_RE.search(text)
+    if m:
+        d, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            return f"{d:02d}.{mo:02d}.{year}"
+
     return None
 
 
@@ -113,69 +125,112 @@ def parse_protocol(url: str) -> str:
     return "; ".join(dict.fromkeys(res))[:400]
 
 
-def _extract_games_from_soup(soup: BeautifulSoup, target_dot: str, year: int) -> tuple[list[dict], list[str]]:
-    games = []
-    seen_keys = set()
-    dates_seen = []
+def _match_id(href: str | None) -> str | None:
+    if not href:
+        return None
+    m = MATCH_HREF_RE.search(href)
+    return m.group(0).rstrip("/") if m else None
 
-    # 1. Основной способ: построчный разбор HTML-таблиц (1 строка <tr> = 1 матч)
-    for tbl in soup.find_all("table"):
-        current_dt = None
-        for tr in tbl.find_all("tr"):
-            cells = [
-                re.sub(r"\s+", " ", td.get_text(" ", strip=True))
-                for td in tr.find_all(["th", "td"])
-            ]
-            cells = [c for c in cells if c]
-            if not cells:
-                continue
 
-            row_text = " | ".join(cells)
-            match_a = tr.find("a", href=re.compile(r"/hockey/match/"))
-            row_dt = norm_date(cells[0], year) or (norm_date(row_text, year) if not match_a else None)
+def _is_small_date_tag(tag) -> bool:
+    if tag.name in ("a", "script", "style", "svg", "path", "img", "button"):
+        return False
+    children = tag.find_all(True, recursive=False)
+    if len(children) > 4:
+        return False
+    return all(c.find(True) is None for c in children)
 
-            if row_dt:
-                current_dt = row_dt
-                if row_dt not in dates_seen:
-                    dates_seen.append(row_dt)
 
-            if current_dt == target_dot and (match_a or len(cells) >= 3):
-                # Пропускаем заголовки таблицы и чистые строки-даты
-                if len(cells) == 1 and row_dt:
-                    continue
-                url = urljoin("https://www.sports.ru", match_a["href"]) if match_a else ""
-                key = url or row_text.lower()
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    games.append({"summary": row_text[:350], "url": url, "stats": ""})
+def _extract_games_dom(soup: BeautifulSoup, target_dot: str, year: int) -> tuple[list[dict], list[str]]:
+    root = soup.find("main") or soup.body or soup
+    active_dt = None
+    dates_seen: list[str] = []
+    seen_match_ids: set[str] = set()
+    games: list[dict] = []
 
-    if games:
-        return games, dates_seen
-
-    # 2. Запасной способ: если матчи свёрстаны через <div>/<li>, а не <table>
-    for a in soup.find_all("a", href=re.compile(r"/hockey/match/")):
-        url = urljoin("https://www.sports.ru", a["href"])
-        if url in seen_keys:
+    for tag in root.find_all(True):
+        # 1. Ищем заголовки/ячейки с датами в порядке следования на странице
+        if _is_small_date_tag(tag):
+            txt = " ".join(tag.stripped_strings)
+            if 4 <= len(txt) <= 60:
+                dt = norm_date(txt, year)
+                if dt:
+                    active_dt = dt
+                    if dt not in dates_seen:
+                        dates_seen.append(dt)
             continue
-        card = a
-        for _ in range(4):
+
+        # 2. Обрабатываем ссылки на конкретные матчи
+        if tag.name != "a":
+            continue
+        mid = _match_id(tag.get("href"))
+        if not mid or mid in seen_match_ids:
+            continue
+
+        # Поднимаемся ровно до контейнера ОДНОГО матча (пока внутри нет ссылок на другие матчи)
+        card = tag
+        for _ in range(8):
             parent = card.parent
-            if not parent or parent.name in ("body", "main", "section"):
+            if not parent or parent.name in ("body", "html", "main", "table", "tbody", "section"):
                 break
-            txt = re.sub(r"\s+", " ", parent.get_text(" | ", strip=True))
-            if 15 <= len(txt) <= 320:
-                card = parent
-                if norm_date(txt, year):
-                    break
+            other_mids = {
+                _match_id(a.get("href"))
+                for a in parent.find_all("a", href=MATCH_HREF_RE)
+            }
+            other_mids.discard(None)
+            if len(other_mids) > 1:
+                break
+            ptxt = re.sub(r"\s+", " ", parent.get_text(" | ", strip=True))
+            if len(ptxt) > 380:
+                break
+            card = parent
+
         card_text = re.sub(r"\s+", " ", card.get_text(" | ", strip=True))
         card_dt = norm_date(card_text, year)
         if card_dt:
+            active_dt = card_dt
             if card_dt not in dates_seen:
                 dates_seen.append(card_dt)
-            if card_dt == target_dot:
-                seen_keys.add(url)
-                games.append({"summary": card_text[:350], "url": url, "stats": ""})
 
+        seen_match_ids.add(mid)
+        if active_dt == target_dot:
+            url = urljoin("https://www.sports.ru", mid + "/")
+            games.append({"summary": card_text[:350], "url": url, "stats": ""})
+
+    return games, dates_seen
+
+
+def _extract_games_fallback(soup: BeautifulSoup, target_dot: str, year: int) -> tuple[list[dict], list[str]]:
+    root = soup.find("main") or soup.body or soup
+    lines = [re.sub(r"\s+", " ", l).strip() for l in root.get_text("\n").splitlines() if l.strip()]
+
+    active_dt = None
+    dates_seen: list[str] = []
+    day_lines: list[str] = []
+
+    for line in lines:
+        if len(line) <= 55:
+            dt = norm_date(line, year)
+            if dt:
+                active_dt = dt
+                if dt not in dates_seen:
+                    dates_seen.append(dt)
+                if active_dt == target_dot and (TIME_RE.search(line) or len(line) > 16):
+                    day_lines.append(line)
+                continue
+        if active_dt == target_dot:
+            day_lines.append(line)
+
+    if not day_lines:
+        return [], dates_seen
+
+    # Передаём все строки игрового дня без обрезки матчей
+    games = []
+    block = " | ".join(day_lines)
+    for start in range(0, len(block), 1200):
+        part = block[start : start + 1200].strip(" |")
+        if len(part) >= 8:
+            games.append({"summary": part, "url": "", "stats": ""})
     return games, dates_seen
 
 
@@ -186,9 +241,15 @@ def parse_games(target_dt: datetime, mode: str) -> list[dict]:
     if not soup:
         return []
 
-    games, dates_seen = _extract_games_from_soup(soup, target_dot, target_dt.year)
+    games, dates_seen = _extract_games_dom(soup, target_dot, target_dt.year)
 
-    # Если нужной даты нет на текущей странице (например, 30 ноября ищем матчи 1 декабря) — ищем ссылку на нужный месяц
+    if not games:
+        fb_games, fb_dates = _extract_games_fallback(soup, target_dot, target_dt.year)
+        dates_seen = list(dict.fromkeys(dates_seen + fb_dates))
+        if fb_games:
+            logging.info("Сработал текстовый резервный парсер (%d блоков)", len(fb_games))
+            games = fb_games
+
     if not games and target_dot not in dates_seen:
         month_stem = MONTHS_NOM[target_dt.month]
         for a in soup.find_all("a", href=True):
@@ -199,11 +260,17 @@ def parse_games(target_dt: datetime, mode: str) -> list[dict]:
                 logging.info("Переход на страницу месяца (%s): %s", txt, month_url)
                 soup2 = fetch_soup(month_url)
                 if soup2:
-                    games, dates_seen2 = _extract_games_from_soup(soup2, target_dot, target_dt.year)
+                    games, dates_seen2 = _extract_games_dom(soup2, target_dot, target_dt.year)
                     dates_seen = list(dict.fromkeys(dates_seen + dates_seen2))
                 break
 
-    logging.info("Даты на Sports.ru (%d шт.): %s", len(dates_seen), ", ".join(dates_seen[:15]) or "нет")
+    sample_dates = dates_seen[:5] + (["..."] + dates_seen[-5:] if len(dates_seen) > 10 else dates_seen[5:])
+    logging.info(
+        "Даты на Sports.ru (%d шт., нужная есть: %s): %s",
+        len(dates_seen),
+        "да" if target_dot in dates_seen else "нет",
+        ", ".join(sample_dates) or "нет",
+    )
     for idx, g in enumerate(games, 1):
         logging.info("Спарсен матч %d: %s", idx, g["summary"])
 
@@ -243,7 +310,6 @@ def sanitize_telegram_html(raw_text: str) -> str:
     txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", raw_text)
     txt = re.sub(r"^#{1,3}\s*(.+)$", r"<b>\1</b>", txt, flags=re.M).strip()
 
-    # Сохраняем только разрешённые HTML-теги Telegram, остальные символы экранируем
     placeholders = []
 
     def _keep_tag(m: re.Match) -> str:
@@ -262,7 +328,7 @@ def balance_html_chunk(chunk: str) -> str:
     out = []
     pos = 0
     for m in ALLOWED_TAG_RE.finditer(chunk):
-        out.append(chunk[pos:m.start()])
+        out.append(chunk[pos : m.start()])
         tag = m.group(0).lower()
         name = tag.strip("</>")
         if not tag.startswith("</"):
@@ -374,40 +440,3 @@ def main() -> None:
 
     sys_p = (
         "Ты грамотный российский хоккейный аналитик Telegram-канала о КХЛ. "
-        "Пиши чистым, естественным русским языком без иностранных слов и канцеляризмов. "
-        "СТРОГО ЗАПРЕЩЕНО выдумывать цифры, проценты большинства, статистику вратарей или факты, которых нет в переданных данных. "
-        "Используй ТОЛЬКО HTML-теги Telegram: <b>, <i>, <blockquote>. Никакого Markdown (** или #). "
-        "Обязательно разбери КАЖДЫЙ матч из списка."
-    )
-
-    if mode == "morning":
-        usr_p = (
-            f"Сделай утренний разбор матчей КХЛ на сегодня ({date_label}). Всего матчей: {len(games)}.\n"
-            f"ТАБЛИЦА:\n{standings}\n\nМАТЧИ:\n{games_str}\n\n"
-            f"Формат:\n🏒 <b>Игровой день КХЛ — {date_label}</b>\nПо каждому матчу: время МСК, места в таблице и очки "
-            "(только из таблицы выше), <b>Плюсы и минусы команд</b>, <b>Ключ к матчу</b>.\n"
-            "В конце: <blockquote>Главный матч дня и вопрос подписчикам.</blockquote>"
-        )
-    elif mode == "tomorrow":
-        usr_p = (
-            f"Сделай дневной анонс матчей КХЛ на завтра ({date_label}). Всего матчей: {len(games)}.\n"
-            f"ТАБЛИЦА:\n{standings}\n\nМАТЧИ:\n{games_str}\n\n"
-            f"Формат:\n📅 <b>Анонс матчей КХЛ на завтра — {date_label}</b>\nПо каждому матчу: время начала (МСК), "
-            "текущие места в таблице и очки (только из таблицы выше), <b>Главная интрига</b>.\n"
-            "В конце: <blockquote>Самый ожидаемый матч завтрашнего дня и вопрос подписчикам.</blockquote>"
-        )
-    else:
-        usr_p = (
-            f"Сделай ночной итог матчей КХЛ за {date_label}. Всего матчей: {len(games)}.\n"
-            f"ТАБЛИЦА:\n{standings}\n\nРЕЗУЛЬТАТЫ:\n{games_str}\n\n"
-            f"Формат:\n🚨 <b>Итоги игрового дня КХЛ — {date_label}</b>\nПо каждому матчу: счёт и блок "
-            "<b>Разбор игры и что пошло не так</b> (причины поражения проигравшей команды, опираясь на переданные данные).\n"
-            "В конце: <blockquote>Главный итог вечера.</blockquote>"
-        )
-
-    post = ask_llm(sys_p, usr_p)
-    send_telegram(post)
-
-
-if __name__ == "__main__":
-    main()

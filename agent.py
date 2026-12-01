@@ -149,7 +149,6 @@ def _extract_games_dom(soup: BeautifulSoup, target_dot: str, year: int) -> tuple
     games: list[dict] = []
 
     for tag in root.find_all(True):
-        # 1. Ищем заголовки/ячейки с датами в порядке следования на странице
         if _is_small_date_tag(tag):
             txt = " ".join(tag.stripped_strings)
             if 4 <= len(txt) <= 60:
@@ -160,14 +159,12 @@ def _extract_games_dom(soup: BeautifulSoup, target_dot: str, year: int) -> tuple
                         dates_seen.append(dt)
             continue
 
-        # 2. Обрабатываем ссылки на конкретные матчи
         if tag.name != "a":
             continue
         mid = _match_id(tag.get("href"))
         if not mid or mid in seen_match_ids:
             continue
 
-        # Поднимаемся ровно до контейнера ОДНОГО матча (пока внутри нет ссылок на другие матчи)
         card = tag
         for _ in range(8):
             parent = card.parent
@@ -224,7 +221,6 @@ def _extract_games_fallback(soup: BeautifulSoup, target_dot: str, year: int) -> 
     if not day_lines:
         return [], dates_seen
 
-    # Передаём все строки игрового дня без обрезки матчей
     games = []
     block = " | ".join(day_lines)
     for start in range(0, len(block), 1200):
@@ -438,7 +434,7 @@ def main() -> None:
         for i, g in enumerate(games, 1)
     )
 
-        sys_p = (
+    sys_p = (
         "Ты грамотный российский хоккейный аналитик Telegram-канала о КХЛ. "
         "Пиши чистым, естественным русским языком без иностранных слов и канцеляризмов. "
         "СТРОГО ЗАПРЕЩЕНО выдумывать цифры, проценты большинства, статистику вратарей или факты, которых нет в переданных данных. "
